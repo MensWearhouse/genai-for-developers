@@ -13,58 +13,191 @@ env:
   GITHUB_APP_ID: '${{ secrets.GH_APP_ID }}'
   GITHUB_REPOSITORY: '${{ secrets.GH_REPOSITORY }}'
   GITHUB_APP_PRIVATE_KEY: '${{ secrets.GH_APP_PRIVATE_KEY }}'
-jobs:
-  DevAI-Reviews:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out repository code
-        uses: actions/checkout@v4
-      - name: List files in the repository
-        run: |
-          ls ${{ github.workspace }}
-      - name: Set up Python 
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11.7'
-      - run: cd ${{ github.workspace }}/devai-cli
-      - run: pip install virtualenv
-      - run: virtualenv venv
-      - run: source venv/bin/activate
-      - run: pip install -r ${{ github.workspace }}/devai-cli/src/requirements.txt
-      - run: pip install --editable ${{ github.workspace }}/devai-cli/src
+jobs:         
+ polaris-full-scan:
+      runs-on: ubuntu-latest
+      steps:
+        - uses: actions/checkout@v3
+        - name: Setup Python
+          uses: actions/setup-python@v5
+          with:
+            python-version: '3.11'
 
-      - name: Authorize. with GCP 
-        uses: 'google-github-actions/auth@v2'
-        with:
-          credentials_json: '${{ secrets.GOOGLE_API_CREDENTIALS }}'
-          project_id: '${{ secrets.PROJECT_ID }}'
-      # - name: Docs update with PR
-      #   run: echo '## Docs Update Results 🚀' >> $GITHUB_STEP_SUMMARY
-      # - run: echo "$(devai document readme -c ${{ github.workspace }}/sample-app/src -f 'sample-app/README.md' -b 'feature/docs-update')" >> $GITHUB_STEP_SUMMARY
-      #   shell: bash
+        - name: Install Dependencies
+          run: |
+            pip install -r requirements.txt
+  
+        - name: Polaris Full Scan
+          uses: MensWearhouse/shared-workflows/.github/actions/polaris-scan@main
+          with:
+            applicationName:     'genai-for-developers'
+            projectName:        'devai-review'
+            assessmentTypes:    "SAST"
+            sastType:           SAST_FULL
+            polarisServerUrl:   ${{ vars.POLARIS_SERVER_URL }}
+            polarisAccessToken: ${{ secrets.POLARIS_ACCESS_TOKEN }}
+            githubToken:        ${{ secrets.GH_TOKEN }}
+            waitForScan:        'true'
+            generateSarif:      'false'
+            sarifSeverities:    'HIGH,CRITICAL'
+            failOnSarif:        'false'
+            
+ #################################  POLARIS RESULTS REPORT START ######################################################################
+ coverity-report:
+     needs: polaris-full-scan
+     name: "Polaris Report Generation"
+     uses: MensWearhouse/shared-workflows/.github/workflows/security-coverity-report.yml@main
+     with:
+       applicationName:     'genai-for-developers'
+       projectName:        'devai-review'
+       branchname:              ${{ github.ref_name }}
+       artifact_retention_days: 30
+     secrets: inherit
+     
+################################# BLACKDUCK VERSIONS COUNT START ######################################################################
+ blackduck-version-count: 
+   runs-on: ubuntu-latest
+   steps:
+     - name: Checkout Source
+       uses: actions/checkout@v6
 
-      - name: Test Coverage Review
-        run: echo '## Test Coverage Review Results 🚀' >> $GITHUB_STEP_SUMMARY
-      - run: echo "$(devai review testcoverage -c ${{ github.workspace }}/sample-app/src)" >> $GITHUB_STEP_SUMMARY
-        shell: bash
+     - name: Enforce Black Duck Version Retention
+       run: |
+          set -e
+          PROJECT_NAME="genai-for-developers"
+          BEARER_TOKEN=$(curl -s -X POST "${{ vars.BLACKDUCK_URL }}/api/tokens/authenticate" \
+            -H "Authorization: token ${{ secrets.BLACKDUCK_TOKEN_NEW }}" \
+            | jq -r '.bearerToken')      
+          PROJECT_ID=$(curl -s \
+            -H "Authorization: Bearer $BEARER_TOKEN" \
+            "${{ vars.BLACKDUCK_URL }}/api/projects?q=name:${PROJECT_NAME}" \
+            | jq -r '.items[0]._meta.href' | awk -F'/' '{print $NF}')   
+          if [ -z "$PROJECT_ID" ] || [ "$PROJECT_ID" = "null" ]; then
+            echo "Black Duck project '${PROJECT_NAME}' not found."
+            exit 1
+          fi   
+          VERSIONS_JSON=$(curl -s \
+            -H "Authorization: Bearer $BEARER_TOKEN" \
+            "${{ vars.BLACKDUCK_URL }}/api/projects/${PROJECT_ID}/versions")    
+          VERSION_COUNT=$(echo "$VERSIONS_JSON" | jq '.totalCount')     
+          echo "Current version count: $VERSION_COUNT"      
+          echo "Available versions:"
+          echo "$VERSIONS_JSON" | jq -r '
+            .items
+            | sort_by(.createdAt)
+            | .[]
+            | "\(.versionName) | \(.createdAt)"
+          '    
+          if [ "$VERSION_COUNT" -ge 8 ]; then
+            echo "Version count is $VERSION_COUNT. Deleting 2 oldest versions."    
+            echo "Versions selected for deletion:"
+            echo "$VERSIONS_JSON" | jq -r '
+              .items
+              | sort_by(.createdAt)
+              | .[0:2]
+              | .[]
+              | "\(.versionName) | \(.createdAt)"
+            '      
+            echo "$VERSIONS_JSON" | jq -r '
+              .items
+              | sort_by(.createdAt)
+              | .[0:2]
+              | .[]._meta.href
+            ' | while read VERSION_URL
+            do
+              echo "Deleting: $VERSION_URL"     
+              curl -s -X DELETE \
+                -H "Authorization: Bearer $BEARER_TOKEN" \
+                "$VERSION_URL"
+            done
+          else
+            echo "Version count is less than 8. No cleanup needed."
+          fi
+  
+ #################################  BLACKDUCK SOURCE SCAN START ##############################################
+ blackduck-fullscan:
+       runs-on: ubuntu-latest
+       steps:
+        - name: Checkout Source
+          uses: actions/checkout@v6
+        
+        - name: BlackDuck Source Scan
+          uses: MensWearhouse/shared-workflows/.github/actions/blackduck-scan@main
+          with:
+            projectName:       'genai-for-developers'
+            version:         devai-review-${{ github.ref_name }}
+            scanType:         SOURCE
+            failOnSeverities: None
+            blackduckUrl:     ${{ vars.BLACKDUCK_URL }}
+            blackduckToken:   ${{ secrets.BLACKDUCK_TOKEN_NEW }}
+            githubToken:      ${{ secrets.GH_TOKEN }}
+ sbom-generation: 
+   needs: blackduck-fullscan
+   name: "SBOM Generation"
+   uses: MensWearhouse/shared-workflows/.github/workflows/security-blackduck-sbom.yml@main
+   with:
+     projectName:       'genai-for-developers'
+     projectversion:    devai-review-${{ github.ref_name }}-
+     sbomType:       SPDX_23
+     reportFormat:   JSON
+     generateCsv:    true
+     generatePdf:    true
+     artifactName:   "SBOM_${{ github.ref_name }}"
+   secrets:
+     BLACKDUCK_URL:       ${{ vars.BLACKDUCK_URL }}
+     BLACKDUCK_API_TOKEN: ${{ secrets.BLACKDUCK_TOKEN_NEW }}
+ ####################################build##################################
+ # DevAI-Reviews:
+ #    runs-on: ubuntu-latest
+ #    steps:
+ #      - name: Check out repository code
+ #        uses: actions/checkout@v4
+ #      - name: List files in the repository
+ #        run: |
+ #          ls ${{ github.workspace }}
+ #      - name: Set up Python 
+ #        uses: actions/setup-python@v5
+ #        with:
+ #          python-version: '3.11.7'
+ #      - run: cd ${{ github.workspace }}/devai-cli
+ #      - run: pip install virtualenv
+ #      - run: virtualenv venv
+ #      - run: source venv/bin/activate
+ #      - run: pip install -r ${{ github.workspace }}/devai-cli/src/requirements.txt
+ #      - run: pip install --editable ${{ github.workspace }}/devai-cli/src
 
-      - name: Code Review
-        run: echo '## Code Review Results 🚀' >> $GITHUB_STEP_SUMMARY
-      - run: echo "$(devai review code -c ${{ github.workspace }}/sample-app/src/main/java/anthos/samples/bankofanthos/balancereader)" >> $GITHUB_STEP_SUMMARY
-        shell: bash
+ #      - name: Authorize. with GCP 
+ #        uses: 'google-github-actions/auth@v2'
+ #        with:
+ #          credentials_json: '${{ secrets.GOOGLE_API_CREDENTIALS }}'
+ #          project_id: '${{ secrets.PROJECT_ID }}'
+ #      # - name: Docs update with PR
+ #      #   run: echo '## Docs Update Results 🚀' >> $GITHUB_STEP_SUMMARY
+ #      # - run: echo "$(devai document readme -c ${{ github.workspace }}/sample-app/src -f 'sample-app/README.md' -b 'feature/docs-update')" >> $GITHUB_STEP_SUMMARY
+ #      #   shell: bash
 
-      - name: Performance Review
-        run: echo '## Performance Review Results 🚀' >> $GITHUB_STEP_SUMMARY
-      - run: echo "$(devai review performance -c ${{ github.workspace }}/sample-app/src/main/java/anthos/samples/bankofanthos/balancereader)" >> $GITHUB_STEP_SUMMARY
-        shell: bash
+ #      - name: Test Coverage Review
+ #        run: echo '## Test Coverage Review Results 🚀' >> $GITHUB_STEP_SUMMARY
+ #      - run: echo "$(devai review testcoverage -c ${{ github.workspace }}/sample-app/src)" >> $GITHUB_STEP_SUMMARY
+ #        shell: bash
 
-      - name: Security Review
-        run: echo '## Security Review Results 🚀' >> $GITHUB_STEP_SUMMARY
-      - run: echo "$(devai review security -c ${{ github.workspace }}/sample-app/src/main/java/anthos/samples/bankofanthos/balancereader)" >> $GITHUB_STEP_SUMMARY
-        shell: bash
+ #      - name: Code Review
+ #        run: echo '## Code Review Results 🚀' >> $GITHUB_STEP_SUMMARY
+ #      - run: echo "$(devai review code -c ${{ github.workspace }}/sample-app/src/main/java/anthos/samples/bankofanthos/balancereader)" >> $GITHUB_STEP_SUMMARY
+ #        shell: bash
 
-      - name: Blockers Review
-        run: echo '## Blockers Review Results 🚀' >> $GITHUB_STEP_SUMMARY
-      - run: echo "$(devai review blockers -c ${{ github.workspace }}/sample-app/pom.xml)" >> $GITHUB_STEP_SUMMARY
-        shell: bash
+ #      - name: Performance Review
+ #        run: echo '## Performance Review Results 🚀' >> $GITHUB_STEP_SUMMARY
+ #      - run: echo "$(devai review performance -c ${{ github.workspace }}/sample-app/src/main/java/anthos/samples/bankofanthos/balancereader)" >> $GITHUB_STEP_SUMMARY
+ #        shell: bash
+
+ #      - name: Security Review
+ #        run: echo '## Security Review Results 🚀' >> $GITHUB_STEP_SUMMARY
+ #      - run: echo "$(devai review security -c ${{ github.workspace }}/sample-app/src/main/java/anthos/samples/bankofanthos/balancereader)" >> $GITHUB_STEP_SUMMARY
+ #        shell: bash
+
+ #      - name: Blockers Review
+ #        run: echo '## Blockers Review Results 🚀' >> $GITHUB_STEP_SUMMARY
+ #      - run: echo "$(devai review blockers -c ${{ github.workspace }}/sample-app/pom.xml)" >> $GITHUB_STEP_SUMMARY
+ #        shell: bash
               
